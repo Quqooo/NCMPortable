@@ -1,0 +1,100 @@
+name: Build & Release NCMPortable
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '发布标签（留空则仅构建上传 Artifact，不创建 Release）'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSYS2 UCRT64 toolchain
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-binutils
+
+      - name: Verify 7-Zip binaries for embedding
+        run: |
+          if (-not (Test-Path 'C:\Program Files\7-Zip\7z.exe') -or -not (Test-Path 'C:\Program Files\7-Zip\7z.dll')) {
+            throw '7-Zip binaries not found in C:\Program Files\7-Zip'
+          }
+          Get-Item 'C:\Program Files\7-Zip\7z.exe','C:\Program Files\7-Zip\7z.dll' | Select-Object Name, Length
+
+      - name: Build NCMPortable binaries (x64)
+        shell: msys2 {0}
+        run: |
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File ./build.ps1 -SkipDeploy
+
+      - name: Check release version and run offline regression
+        env:
+          RELEASE_TAG: ${{ inputs.tag || (startsWith(github.ref, 'refs/tags/v') && github.ref_name) || '' }}
+        run: |
+          ./tests/check-version.ps1 -Tag "$env:RELEASE_TAG"
+          python tests/regression.py
+          if ($LASTEXITCODE -ne 0) { throw 'Regression failed' }
+
+      - name: Generate SHA256SUMS
+        run: |
+          $files = @(
+            'bin\NCMPortableManager.exe',
+            'bin\NCMPortable.exe',
+            'bin\NCMPortableHook.dll'
+          )
+          $lines = foreach ($f in $files) {
+            $h = (Get-FileHash -Path $f -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$h  $(Split-Path -Leaf $f)"
+          }
+          $lines | Set-Content -Path 'bin\SHA256SUMS.txt' -Encoding UTF8
+          Get-Content 'bin\SHA256SUMS.txt'
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: NCMPortable-win-x64
+          path: |
+            bin/NCMPortableManager.exe
+            bin/NCMPortable.exe
+            bin/NCMPortableHook.dll
+            bin/SHA256SUMS.txt
+            LICENSE
+            THIRD_PARTY_NOTICES.md
+            7zip-License.txt
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag != '' && inputs.tag || github.ref_name }}
+          name: NCMPortable ${{ inputs.tag != '' && inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          target_commitish: ${{ github.sha }}
+          files: |
+            bin/NCMPortableManager.exe
+            bin/NCMPortable.exe
+            bin/NCMPortableHook.dll
+            bin/SHA256SUMS.txt
+            LICENSE
+            THIRD_PARTY_NOTICES.md
+            7zip-License.txt
